@@ -1,0 +1,8 @@
+
+.env
+
+.env
+*.xlsx
+*.xls
+*.txt
+venv/
