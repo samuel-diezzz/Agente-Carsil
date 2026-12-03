@@ -1,0 +1,63 @@
+﻿================================================================================
+INSTRUCTIVO DE EJECUCION LOCAL - AGENTE DE CONCILIACION DE NOMINA (CARSIL GROUP)
+================================================================================
+
+1. REQUISITOS PREVIOS EN EL COMPUTADOR
+--------------------------------------
+- Python 3.10 o superior instalado (marcar la casilla "Add Python to PATH" durante la instalacion).
+- Git instalado (opcional si se descarga el repositorio como archivo ZIP desde GitHub).
+- Una clave API de Google Gemini (GEMINI_API_KEY).
+
+2. DESCARGAR EL PROYECTO
+------------------------
+Abra una terminal (PowerShell o CMD) en la carpeta donde desea guardar el proyecto y ejecute:
+
+    git clone https://github.com/samuel-diezzz/Agente-Carsil.git
+    cd Agente-Carsil
+
+(Si descargo el ZIP desde GitHub, descomprimalo y abra la terminal dentro de la carpeta descomprimida).
+
+3. CREAR ENTORNO VIRTUAL E INSTALAR DEPENDENCIAS
+------------------------------------------------
+Ejecute los siguientes comandos dentro de la carpeta del proyecto:
+
+    python -m venv venv
+    .\venv\Scripts\Activate.ps1
+    pip install -r requirements.txt
+
+(Nota: Si Windows bloquea la ejecucion de scripts en PowerShell, ejecute primero:
+ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser)
+
+4. CONFIGURAR LA CLAVE API DE GEMINI
+------------------------------------
+Cree un archivo llamado .env en la carpeta raiz del proyecto (junto a app.py) con el siguiente contenido:
+
+    GEMINI_API_KEY=pegar_aqui_su_clave_api
+
+(Tambien puede ingresarla directamente en el campo "Gemini API Key" de la barra lateral al abrir la aplicacion).
+
+5. EJECUTAR LA APLICACION
+-------------------------
+Con el entorno virtual activado, inicie el servidor local ejecutando:
+
+    streamlit run app.py
+
+El navegador se abrira automaticamente en http://localhost:8501.
+
+6. FLUJO DE USO EN LA APLICACION
+--------------------------------
+1. En el panel izquierdo ("1. Insumos del Lote"), cargue:
+   - Archivo de Nomina (.xlsx)
+   - Plantilla / Maestro Bancario BBVA (.xls)
+2. En el apartado "2. Parametros del Archivo Plano", ajuste si lo requiere:
+   - Concepto del pago (por defecto: "nomina noviembre", maximo 40 caracteres).
+   - Nombre del archivo de salida (por defecto: "Planocash.txt").
+3. En el chat inferior escriba:
+   "Cruza los archivos cargados y dime que incidencias y advertencias hay"
+4. Revise las metricas, incidencias bloqueantes y advertencias informativas.
+5. Para generar el plano, escriba en el chat:
+   "Aprueba los pagos validos y genera el archivo plano"
+6. Descargue el archivo .txt auditado desde el boton superior.
+
+(Nota: El panel izquierdo tambien incluye los botones directos "1. Cruzar Archivos" y "2. Generar Archivo Plano" para operar sin depender del chat).
+================================================================================
