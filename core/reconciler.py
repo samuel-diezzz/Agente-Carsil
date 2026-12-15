@@ -1,36 +1,95 @@
 import re
 import unicodedata
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import pandas as pd
 
 TOPE_ADVERTENCIA_PAGO = Decimal("20000000.00")
 
 
-def normalizar_decimal(valor) -> Decimal:
-    """Convierte importes con fórmulas/decimales largos a Decimal exacto de 2 decimales."""
-    if pd.isna(valor) or str(valor).strip() == "":
-        return Decimal("0.00")
-    limpio = str(valor).replace(",", "").strip()
-    return Decimal(limpio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+def parsear_monto_estricto(valor) -> tuple[Decimal | None, str | None]:
+    """
+    Valida estrictamente el formato numérico del monto.
+    Rechaza valores ambiguos con comas ('1000,50', '1.000,50'), símbolos o texto.
+    Retorna (Decimal, None) si es válido, o (None, motivo_error) si debe rechazarse.
+    """
+    if pd.isna(valor):
+        return None, "El campo 'TOTAL A PAGAR' está vacío."
+
+    texto = str(valor).strip()
+    if not texto or texto.lower() == "nan":
+        return None, "El campo 'TOTAL A PAGAR' está vacío."
+
+    if "," in texto:
+        return None, f"Formato de monto ambiguo ('{texto}'): contiene coma decimal/miles."
+    if texto.count(".") > 1:
+        return None, f"Formato de monto ambiguo ('{texto}'): contiene múltiples puntos."
+
+    if not re.fullmatch(r"-?\d+(\.\d+)?", texto):
+        return None, f"Formato de monto inválido ('{texto}'): contiene caracteres no numéricos."
+
+    try:
+        monto = Decimal(texto).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return None, f"No se pudo convertir el monto '{texto}' a decimal exacto."
+
+    if monto <= Decimal("0.00"):
+        return None, f"El monto (${monto:,.2f}) debe ser mayor a cero."
+
+    if monto > Decimal("9999999999999.99"):
+        return None, f"El monto (${monto:,.2f}) excede los 15 dígitos permitidos por el formato BBVA."
+
+    return monto, None
+
+
+def validar_cuenta_bancaria_estricta(no_cuenta_raw, banco: str) -> tuple[str | None, str, str | None]:
+    """
+    Valida el número de cuenta SIN truncar dígitos y SIN convertir entradas inválidas en ceros:
+    - BBVA (código '13'): exige exactamente 9 dígitos.
+    - Otros bancos (ACH): exige entre 6 y 16 dígitos numéricos.
+    """
+    if pd.isna(no_cuenta_raw):
+        return None, "", "No tiene número de cuenta registrado en el maestro bancario."
+
+    texto = str(no_cuenta_raw).strip()
+    if not texto or texto.lower() == "nan":
+        return None, "", "No tiene número de cuenta registrado en el maestro bancario."
+
+    if re.fullmatch(r"\d+\.0+", texto):
+        texto = texto.split(".")[0]
+
+    if not re.fullmatch(r"\d+", texto):
+        return None, "", f"Cuenta bancaria inválida ('{texto}'): contiene caracteres no numéricos o espacios."
+
+    if int(texto) == 0:
+        return None, "", f"Cuenta bancaria inválida ('{texto}'): no puede estar compuesta solo por ceros."
+
+    banco_norm = str(banco).strip().zfill(4)
+    if banco_norm == "0013":
+        if len(texto) != 9:
+            return None, "", (
+                f"Cuenta BBVA inválida ('{texto}'): tiene {len(texto)} dígitos y BBVA exige exactamente 9 dígitos (no se recorta)."
+            )
+        return texto, texto[:3].zfill(3), None
+
+    if len(texto) < 6 or len(texto) > 16:
+        return None, "", (
+            f"Cuenta ACH inválida ('{texto}'): tiene {len(texto)} dígitos y debe estar entre 6 y 16 dígitos (no se recorta)."
+        )
+
+    return texto, "000", None
 
 
 def quitar_tildes(texto: str) -> str:
-    """Elimina tildes y diacríticos manteniendo la Ñ intacta o normalizada para comparar."""
     nfkd = unicodedata.normalize("NFD", str(texto))
     return "".join(c for c in nfkd if unicodedata.category(c) != "Mn")
 
 
 def normalizar_tokens_nombre(texto: str) -> set[str]:
-    """Extrae las palabras del nombre en mayúsculas y sin tildes para comparar similitud."""
     limpio = re.sub(r"\s+", " ", quitar_tildes(texto).upper()).strip()
     return set(limpio.split(" ")) if limpio else set()
 
 
 def evaluar_diferencia_nombre(nombre_nomina: str, nombre_banco: str) -> tuple[str | None, str | None]:
-    """
-    Compara el nombre en nómina vs maestro bancario (priorizando siempre la cédula).
-    Retorna (tipo_advertencia, detalle) o (None, None) si son idénticos.
-    """
     nom_clean = re.sub(r"\s+", " ", str(nombre_nomina).upper()).strip()
     bco_clean = re.sub(r"\s+", " ", str(nombre_banco).upper()).strip()
 
@@ -40,162 +99,225 @@ def evaluar_diferencia_nombre(nombre_nomina: str, nombre_banco: str) -> tuple[st
     if quitar_tildes(nom_clean) == quitar_tildes(bco_clean):
         return (
             "DIFERENCIA_TILDES",
-            f"Mismo nombre con distinta acentuación: Nómina '{nom_clean}' vs Banco '{bco_clean}'. Se prioriza cédula."
+            f"Distinta acentuación: Nómina '{nom_clean}' vs Banco '{bco_clean}'. Se prioriza cédula."
         )
 
-    tokens_nom = normalizar_tokens_nombre(nom_clean)
-    tokens_bco = normalizar_tokens_nombre(bco_clean)
-    if tokens_nom != tokens_bco:
+    if normalizar_tokens_nombre(nom_clean) != normalizar_tokens_nombre(bco_clean):
         return (
             "NOMBRE_DIFERENTE",
-            f"Diferencia en nombres/apellidos: Nómina '{nom_clean}' vs Banco '{bco_clean}'. Se prioriza cédula y se incluye en el pago."
+            f"Diferencia en nombres/apellidos: Nómina '{nom_clean}' vs Banco '{bco_clean}'. Se prioriza cédula y se paga."
         )
 
     return None, None
 
 
-def extraer_datos_cuenta_bbva(no_cuenta_raw: str, banco: str) -> tuple[str, str]:
-    """Para BBVA (código 13), extrae los 3 primeros dígitos como código de oficina sin validar catálogo."""
-    digitos = re.sub(r"\D", "", str(no_cuenta_raw))
-    cod_oficina = digitos[:3].zfill(3) if str(banco).strip() == "13" and len(digitos) >= 3 else "000"
-    return digitos, cod_oficina
-
-
 def conciliar_nomina(df_nomina: pd.DataFrame, datos_banco: dict[str, pd.DataFrame]) -> dict:
     """
-    Cruza la nómina de CARSIL GROUP contra la hoja 'Beneficiarios' del maestro BBVA.
-    Los empleados con observación de renuncia o novedades SÍ se incluyen en el plano
-    siempre que tengan cuenta bancaria válida y monto > 0.
+    Concilia la nómina contra el maestro bancario con controles estrictos de integridad,
+    duplicidad en ambos archivos, formatos monetarios y cuentas bancarias.
     """
     df_maestro = datos_banco["beneficiarios"]
 
-    incidencias = []      # Errores bloqueantes (no entran al TXT)
-    advertencias = []     # Observaciones informativas (sí entran al TXT)
+    incidencias = []
+    advertencias = []
     pagos_validos = []
+
+    total_nomina_original = Decimal("0.00")
+    total_excluido = Decimal("0.00")
     total_lote = Decimal("0.00")
 
-    # 1. Detectar cédulas duplicadas en nómina
-    duplicados = df_nomina[df_nomina.duplicated(subset=["Cédula de Ciudadanía"], keep=False)]
-    for _, row in duplicados.iterrows():
-        nombre_completo = f"{row.get('APELLIDOS', '')} {row.get('NOMBRES', '')}".strip()
-        incidencias.append({
-            "identificacion": row.get("Cédula de Ciudadanía", ""),
-            "nombre": nombre_completo,
-            "monto": str(normalizar_decimal(row.get("TOTAL A PAGAR", "0"))),
-            "tipo_error": "DUPLICADO_NOMINA",
-            "detalle": "Cédula duplicada en el archivo de nómina."
-        })
+    # 1. Detectar cédulas duplicadas en el MAESTRO BANCARIO
+    duplicados_maestro = set(
+        df_maestro[df_maestro.duplicated(subset=["Identificación"], keep=False)]["Identificación"].tolist()
+    )
+    df_maestro_unico = df_maestro[~df_maestro["Identificación"].isin(duplicados_maestro)].copy()
 
-    df_nom_limpia = df_nomina.drop_duplicates(subset=["Cédula de Ciudadanía"], keep=False)
-
-    # 2. Cruce contra Beneficiarios por Cédula
-    cruce = pd.merge(
-        df_nom_limpia,
-        df_maestro,
-        left_on="Cédula de Ciudadanía",
-        right_on="Identificación",
-        how="left"
+    # 2. Detectar cédulas duplicadas en la NÓMINA (solo entre filas con cédula válida)
+    con_cedula_mask = df_nomina["Cédula de Ciudadanía"].str.fullmatch(r"\d+", na=False)
+    duplicados_nomina = set(
+        df_nomina[con_cedula_mask & df_nomina.duplicated(subset=["Cédula de Ciudadanía"], keep=False)][
+            "Cédula de Ciudadanía"
+        ].tolist()
     )
 
-    for _, row in cruce.iterrows():
-        ident = row.get("Cédula de Ciudadanía", "")
-        nombre_nom = f"{row.get('APELLIDOS', '')} {row.get('NOMBRES', '')}".strip()
+    mapa_maestro = df_maestro_unico.set_index("Identificación").to_dict(orient="index")
+
+    for _, row in df_nomina.iterrows():
+        fila_excel = row.get("_fila_excel", "?")
+        ident = str(row.get("Cédula de Ciudadanía", "")).strip()
+        ident_raw = str(row.get("Cédula_Raw", ident)).strip()
+        nombre_nom = f"{row.get('APELLIDOS', '') or ''} {row.get('NOMBRES', '') or ''}".strip() or "(Sin nombre)"
         obs_raw = str(row.get("OBSERVACIONES", "") or "").strip()
         obs = "" if obs_raw.lower() == "nan" else obs_raw
-        monto = normalizar_decimal(row.get("TOTAL A PAGAR", "0"))
-        no_cuenta = row.get("No Cuenta")
 
-        # Bloqueante 1: Sin cuenta bancaria en el maestro (imposible generar línea TXT sin cuenta)
-        if pd.isna(no_cuenta) or str(no_cuenta).strip() == "" or str(no_cuenta).strip().lower() == "nan":
-            en_maestro = pd.notna(row.get("Identificación"))
-            motivo = (
-                "Usuario existe en maestro bancario pero NO tiene número de cuenta registrado."
-                if en_maestro
-                else "No existe en el maestro 'Beneficiarios' del banco (sin cuenta para dispersar)."
-            )
+        monto_valido, error_monto = parsear_monto_estricto(row.get("TOTAL A PAGAR"))
+        monto_contable = monto_valido if monto_valido is not None else Decimal("0.00")
+        total_nomina_original += monto_contable
+        monto_str = str(monto_valido) if monto_valido is not None else str(row.get("TOTAL A PAGAR", "0"))
+
+        # Bloqueante A: Fila sin cédula o cédula no numérica
+        if not ident or not re.fullmatch(r"\d+", ident):
+            total_excluido += monto_contable
+            incidencias.append({
+                "fila_excel": fila_excel,
+                "identificacion": ident_raw or "SIN_CEDULA",
+                "nombre": nombre_nom,
+                "monto": monto_str,
+                "tipo_error": "SIN_CEDULA",
+                "detalle": f"Fila {fila_excel} sin cédula válida ('{ident_raw}'). Registro bloqueado y conservado en auditoría."
+            })
+            continue
+
+        # Bloqueante B: Cédula duplicada en nómina
+        if ident in duplicados_nomina:
+            total_excluido += monto_contable
+            incidencias.append({
+                "fila_excel": fila_excel,
+                "identificacion": ident,
+                "nombre": nombre_nom,
+                "monto": monto_str,
+                "tipo_error": "DUPLICADO_NOMINA",
+                "detalle": "Cédula duplicada en el archivo de nómina."
+            })
+            continue
+
+        # Bloqueante C: Cédula duplicada en el maestro bancario
+        if ident in duplicados_maestro:
+            total_excluido += monto_contable
+            incidencias.append({
+                "fila_excel": fila_excel,
+                "identificacion": ident,
+                "nombre": nombre_nom,
+                "monto": monto_str,
+                "tipo_error": "DUPLICADO_MAESTRO_BANCARIO",
+                "detalle": "La cédula aparece repetida en el maestro 'Beneficiarios' del banco. Bloqueado hasta depurar."
+            })
+            continue
+
+        # Bloqueante D: Formato de monto ambiguo o inválido
+        if error_monto is not None:
+            incidencias.append({
+                "fila_excel": fila_excel,
+                "identificacion": ident,
+                "nombre": nombre_nom,
+                "monto": monto_str,
+                "tipo_error": "FORMATO_MONTO_AMBIGUO",
+                "detalle": error_monto
+            })
+            continue
+
+        # Bloqueante E: No existe en maestro bancario
+        if ident not in mapa_maestro:
+            total_excluido += monto_valido
+            motivo = "No existe en el maestro 'Beneficiarios' del banco."
             if obs:
                 motivo += f" [Observación en nómina: {obs}]"
             incidencias.append({
+                "fila_excel": fila_excel,
                 "identificacion": ident,
                 "nombre": nombre_nom,
-                "monto": str(monto),
-                "tipo_error": "SIN_CUENTA_BANCARIA",
+                "monto": str(monto_valido),
+                "tipo_error": "NO_EXISTE_EN_MAESTRO",
                 "detalle": motivo
             })
             continue
 
-        # Bloqueante 2: Monto inválido
-        if monto <= Decimal("0.00"):
+        datos_bco = mapa_maestro[ident]
+        banco = str(datos_bco.get("Banco", "") or "").strip()
+        if re.fullmatch(r"\d+\.0+", banco):
+            banco = banco.split(".")[0]
+
+        # Bloqueante F: Código de banco inválido
+        if not re.fullmatch(r"\d{1,4}", banco) or int(banco) == 0:
+            total_excluido += monto_valido
             incidencias.append({
+                "fila_excel": fila_excel,
                 "identificacion": ident,
                 "nombre": nombre_nom,
-                "monto": str(monto),
-                "tipo_error": "MONTO_INVALIDO",
-                "detalle": "El total a pagar es menor o igual a cero."
+                "monto": str(monto_valido),
+                "tipo_error": "BANCO_INVALIDO",
+                "detalle": f"Código de banco inválido ('{banco}') en maestro bancario."
             })
             continue
 
-        banco = str(row.get("Banco", "")).strip()
-        cuenta_limpia, cod_oficina = extraer_datos_cuenta_bbva(no_cuenta, banco)
-        nombre_banco = str(row.get("Apellidos y Nombres", nombre_nom)).strip()
+        # Bloqueante G: Cuenta bancaria inválida (sin recortar ni convertir a ceros)
+        cuenta_ok, cod_oficina, error_cuenta = validar_cuenta_bancaria_estricta(datos_bco.get("No Cuenta"), banco)
+        if error_cuenta is not None:
+            total_excluido += monto_valido
+            motivo = error_cuenta
+            if obs:
+                motivo += f" [Observación en nómina: {obs}]"
+            incidencias.append({
+                "fila_excel": fila_excel,
+                "identificacion": ident,
+                "nombre": nombre_nom,
+                "monto": str(monto_valido),
+                "tipo_error": "CUENTA_BANCARIA_INVALIDA",
+                "detalle": motivo
+            })
+            continue
 
-        # Advertencia 1: Observación en nómina (ej. RENUNCIA) con cuenta válida -> SÍ se paga
+        nombre_banco = str(datos_bco.get("Apellidos y Nombres") or nombre_nom).strip()
+
+        # Advertencias no bloqueantes
         if obs:
             advertencias.append({
                 "identificacion": ident,
                 "nombre_nomina": nombre_nom,
                 "nombre_banco": nombre_banco,
-                "monto": str(monto),
+                "monto": str(monto_valido),
                 "tipo_advertencia": "NOVEDAD_EN_NOMINA",
-                "detalle": f"Tiene observación '{obs}' en nómina, pero cuenta con datos bancarios válidos; SÍ se incluye en el pago."
+                "detalle": f"Tiene observación '{obs}', pero cuenta con datos bancarios válidos; SÍ se incluye en el pago."
             })
 
-        # Advertencia 2: Diferencia en tildes o nombres (se prioriza la cédula)
         tipo_adv, detalle_adv = evaluar_diferencia_nombre(nombre_nom, nombre_banco)
         if tipo_adv:
             advertencias.append({
                 "identificacion": ident,
                 "nombre_nomina": nombre_nom,
                 "nombre_banco": nombre_banco,
-                "monto": str(monto),
+                "monto": str(monto_valido),
                 "tipo_advertencia": tipo_adv,
                 "detalle": detalle_adv
             })
 
-        # Advertencia 3: Pago individual superior a $20.000.000
-        if monto > TOPE_ADVERTENCIA_PAGO:
+        if monto_valido > TOPE_ADVERTENCIA_PAGO:
             advertencias.append({
                 "identificacion": ident,
                 "nombre_nomina": nombre_nom,
                 "nombre_banco": nombre_banco,
-                "monto": str(monto),
+                "monto": str(monto_valido),
                 "tipo_advertencia": "MONTO_SUPERA_20M",
-                "detalle": (
-                    f"El pago de ${monto:,.2f} supera el umbral de control de $20,000,000.00. "
-                    "Se incluye en el lote pero requiere verificación."
-                )
+                "detalle": f"El pago de ${monto_valido:,.2f} supera el umbral de $20,000,000.00. Se incluye pero requiere verificación."
             })
+
+        tipo_id = str(datos_bco.get("Tipo Id", "1") or "1").strip().split(".")[0]
+        digito_v = str(datos_bco.get("Digito V", "0") or "0").strip().split(".")[0]
+        forma_pago = str(datos_bco.get("Forma pago", "1") or "1").strip().split(".")[0]
+        tipo_cuenta = str(datos_bco.get("Tipo Cuenta", "2") or "2").strip().split(".")[0]
 
         pagos_validos.append({
             "identificacion": ident,
-            "tipo_id": str(row.get("Tipo Id", "1")).strip(),
-            "digito_v": str(row.get("Digito V", "0")).strip(),
+            "tipo_id": tipo_id,
+            "digito_v": digito_v,
             "nombre": nombre_banco,
-            "forma_pago": str(row.get("Forma pago", "1")).strip(),
+            "forma_pago": forma_pago,
             "banco": banco,
-            "tipo_cuenta": str(row.get("Tipo Cuenta", "2")).strip(),
-            "cuenta": cuenta_limpia,
+            "tipo_cuenta": tipo_cuenta,
+            "cuenta": cuenta_ok,
             "cod_oficina": cod_oficina,
-            "monto": monto,
-            "email": str(row.get("E-mail (Opcional)", "") or "").strip()
+            "monto": monto_valido,
+            "email": str(datos_bco.get("E-mail (Opcional)", "") or "").strip()
         })
-        total_lote += monto
+        total_lote += monto_valido
 
     return {
         "total_registros_leidos": len(df_nomina),
         "cantidad_validos": len(pagos_validos),
         "cantidad_incidencias": len(incidencias),
         "cantidad_advertencias": len(advertencias),
+        "total_nomina_original": str(total_nomina_original),
+        "total_excluido": str(total_excluido),
         "total_a_dispersar": str(total_lote),
         "pagos_validos": pagos_validos,
         "incidencias": incidencias,
