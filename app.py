@@ -31,6 +31,7 @@ DEFAULT_STATES = {
     "concepto_aplicado": "nomina noviembre",
     "nombre_archivo_aplicado": "Planocash.txt",
     "mensajes": [],
+    "historiales_por_lote": {},
 }
 for k, v in DEFAULT_STATES.items():
     if k not in st.session_state:
@@ -47,6 +48,8 @@ def reiniciar_estado_lote(limpiar_chat: bool = False):
     st.session_state.auditoria_txt = None
     if limpiar_chat:
         st.session_state.mensajes = []
+        if st.session_state.firma_lote_actual:
+            st.session_state.historiales_por_lote[st.session_state.firma_lote_actual] = []
 
 
 def normalizar_nombre_txt(nombre: str) -> str:
@@ -111,7 +114,7 @@ with st.sidebar:
     )
 
 
-# --- DETECCIÓN AUTOMÁTICA DE CAMBIO DE ARCHIVOS ---
+# --- DETECCIÓN AUTOMÁTICA DE CAMBIO DE ARCHIVOS E HISTORIAL POR LOTE ---
 nueva_firma = (
     calcular_firma_archivos(archivo_xlsx.getvalue(), archivo_xls.getvalue())
     if (archivo_xlsx and archivo_xls)
@@ -119,18 +122,31 @@ nueva_firma = (
 )
 
 if nueva_firma != st.session_state.firma_lote_actual:
+    firma_anterior = st.session_state.firma_lote_actual
+    if firma_anterior is not None:
+        st.session_state.historiales_por_lote[firma_anterior] = list(st.session_state.mensajes)
+
     tenia_conciliacion = st.session_state.resultado_conciliacion is not None
     st.session_state.firma_lote_actual = nueva_firma
     reiniciar_estado_lote(limpiar_chat=False)
-    if tenia_conciliacion:
+
+    # Cargar únicamente el historial correspondiente al nuevo lote (nunca el de otro lote)
+    st.session_state.mensajes = (
+        list(st.session_state.historiales_por_lote.get(nueva_firma, []))
+        if nueva_firma
+        else []
+    )
+
+    if tenia_conciliacion and nueva_firma is not None:
         st.session_state.mensajes.append({
             "role": "assistant",
             "content": (
-                "🔄 **Se detectó un cambio en los archivos cargados.** "
-                "La conciliación y el archivo plano anteriores fueron invalidados. "
+                "🔄 **Se cargó un nuevo lote de archivos.** "
+                "El historial anterior quedó separado y la conciliación previa fue invalidada. "
                 "Ejecuta un nuevo cruce para analizar este lote."
             )
         })
+        st.session_state.historiales_por_lote[nueva_firma] = list(st.session_state.mensajes)
         st.rerun()
 
 
@@ -289,7 +305,7 @@ if st.session_state.aprobado and st.session_state.txt_generado:
 
     st.download_button(
         label=f"Descargar {st.session_state.nombre_archivo_aplicado}",
-        data=st.session_state.txt_generado.encode("cp1252", errors="replace"),
+        data=st.session_state.txt_generado.encode("cp1252", errors="strict"),
         file_name=st.session_state.nombre_archivo_aplicado,
         mime="text/plain"
     )
@@ -320,7 +336,7 @@ def construir_contexto_lote_sistema() -> str:
     return f"ESTADO ACTUAL DEL LOTE EN MEMORIA:\n{json.dumps(resumen_estado, ensure_ascii=False)}"
 
 
-# --- CHAT CON EL AGENTE ---
+# --- CHAT CON EL AGENTE (AISLADO POR LOTE) ---
 st.divider()
 for msg in st.session_state.mensajes:
     with st.chat_message(msg["role"]):
@@ -332,6 +348,9 @@ if prompt_usuario := st.chat_input("Ej: Cruza los archivos cargados y dime qué 
         st.stop()
 
     st.session_state.mensajes.append({"role": "user", "content": prompt_usuario})
+    if st.session_state.firma_lote_actual:
+        st.session_state.historiales_por_lote[st.session_state.firma_lote_actual] = list(st.session_state.mensajes)
+
     with st.chat_message("user"):
         st.markdown(prompt_usuario)
 
@@ -360,7 +379,7 @@ if prompt_usuario := st.chat_input("Ej: Cruza los archivos cargados y dime qué 
                     temperature=0.0
                 )
 
-                # Construir historial conversacional completo para mantener contexto en seguimientos
+                # Construir historial conversacional exclusivo del lote activo
                 historial_contents = []
                 for m in st.session_state.mensajes:
                     rol_api = "user" if m["role"] == "user" else "model"
@@ -408,6 +427,8 @@ if prompt_usuario := st.chat_input("Ej: Cruza los archivos cargados y dime qué 
                     texto_respuesta = respuesta.text or "Operación ejecutada. Revisa los paneles superiores."
                     st.markdown(texto_respuesta)
                     st.session_state.mensajes.append({"role": "assistant", "content": texto_respuesta})
+                    if st.session_state.firma_lote_actual:
+                        st.session_state.historiales_por_lote[st.session_state.firma_lote_actual] = list(st.session_state.mensajes)
                     st.rerun()
 
             except Exception as e:

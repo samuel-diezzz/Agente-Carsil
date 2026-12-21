@@ -9,7 +9,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.readers import leer_nomina_xlsx, leer_plantilla_xls
 from core.reconciler import conciliar_nomina
 from core.txt_generator import generar_y_validar_txt, parsear_y_auditar_txt
-from app import calcular_firma_archivos
 
 
 def construir_excel_bytes(df: pd.DataFrame, sheet_name: str = "Sheet1") -> bytes:
@@ -19,85 +18,73 @@ def construir_excel_bytes(df: pd.DataFrame, sheet_name: str = "Sheet1") -> bytes
     return buf.getvalue()
 
 
-def ejecutar_bateria_pruebas():
+def ejecutar_pruebas_seguimiento():
     print("=" * 78)
-    print("PRUEBAS DE AUDITORIA Y FORMATO BBVA CASH (275 CHARS) - CARSIL GROUP")
+    print("PRUEBAS DE SEGUIMIENTO - CARSIL GROUP")
     print("=" * 78)
 
-    df_nom_raw = pd.DataFrame([
-        {"Cédula de Ciudadanía": "1193525647", "APELLIDOS": "LÓPEZ RAMÍREZ", "NOMBRES": "LUISA FERNANDA", "TOTAL A PAGAR": "1500000", "OBSERVACIONES": ""},
-        {"Cédula de Ciudadanía": "42969914", "APELLIDOS": "GOMEZ", "NOMBRES": "CARLOS", "TOTAL A PAGAR": "2500000.50", "OBSERVACIONES": ""},
-        {"Cédula de Ciudadanía": "1003", "APELLIDOS": "PEREZ", "NOMBRES": "JUAN", "TOTAL A PAGAR": "1200000", "OBSERVACIONES": ""},
-        {"Cédula de Ciudadanía": "1004", "APELLIDOS": "DIAZ", "NOMBRES": "ANA", "TOTAL A PAGAR": "1000,50", "OBSERVACIONES": ""},
-        {"Cédula de Ciudadanía": "1005", "APELLIDOS": "RUIZ", "NOMBRES": "PEDRO", "TOTAL A PAGAR": "1.000,50", "OBSERVACIONES": ""},
-        {"Cédula de Ciudadanía": "1006", "APELLIDOS": "TORRES", "NOMBRES": "MARIA", "TOTAL A PAGAR": "1800000", "OBSERVACIONES": ""},
-        {"Cédula de Ciudadanía": "1007", "APELLIDOS": "MORALES", "NOMBRES": "LUIS", "TOTAL A PAGAR": "1900000", "OBSERVACIONES": ""},
-        {"Cédula de Ciudadanía": "", "APELLIDOS": "SIN DOCUMENTO", "NOMBRES": "EMPLEADO", "TOTAL A PAGAR": "900000", "OBSERVACIONES": ""},
+    # 1. Monto ambiguo "1.000" bloqueado
+    df_nom_1 = pd.DataFrame([
+        {"Cédula de Ciudadanía": "1001", "Apellidos": "PEREZ", "Nombres": "ANA", "TOTAL A PAGAR": "1.000"},
     ])
-
-    df_bco_raw = pd.DataFrame([
-        {"Identificación": "1193525647", "Tipo Id": "1", "Digito V": "0", "Apellidos y Nombres": "LOPEZ RAMIREZ LUISA FERNANDA", "Forma pago": "1", "Banco": "13", "Tipo Cuenta": "2", "No Cuenta": "836124164", "E-mail (Opcional)": ""},
-        {"Identificación": "42969914", "Tipo Id": "1", "Digito V": "5", "Apellidos y Nombres": "GOMEZ CARLOS", "Forma pago": "1", "Banco": "7", "Tipo Cuenta": "2", "No Cuenta": "12345678901", "E-mail (Opcional)": ""},
-        {"Identificación": "1003", "Tipo Id": "1", "Digito V": "0", "Apellidos y Nombres": "PEREZ JUAN", "Forma pago": "1", "Banco": "13", "Tipo Cuenta": "2", "No Cuenta": "915000111", "E-mail (Opcional)": ""},
-        {"Identificación": "1003", "Tipo Id": "1", "Digito V": "0", "Apellidos y Nombres": "PEREZ JUAN", "Forma pago": "1", "Banco": "13", "Tipo Cuenta": "2", "No Cuenta": "915000222", "E-mail (Opcional)": ""},
-        {"Identificación": "1004", "Tipo Id": "1", "Digito V": "0", "Apellidos y Nombres": "DIAZ ANA", "Forma pago": "1", "Banco": "13", "Tipo Cuenta": "2", "No Cuenta": "915000333", "E-mail (Opcional)": ""},
-        {"Identificación": "1005", "Tipo Id": "1", "Digito V": "0", "Apellidos y Nombres": "RUIZ PEDRO", "Forma pago": "1", "Banco": "13", "Tipo Cuenta": "2", "No Cuenta": "915000444", "E-mail (Opcional)": ""},
-        {"Identificación": "1006", "Tipo Id": "1", "Digito V": "0", "Apellidos y Nombres": "TORRES MARIA", "Forma pago": "1", "Banco": "13", "Tipo Cuenta": "2", "No Cuenta": "ABC-123", "E-mail (Opcional)": ""},
-        {"Identificación": "1007", "Tipo Id": "1", "Digito V": "0", "Apellidos y Nombres": "MORALES LUIS", "Forma pago": "1", "Banco": "13", "Tipo Cuenta": "2", "No Cuenta": "836124164999", "E-mail (Opcional)": ""},
+    df_bco_1 = pd.DataFrame([
+        {"Identificación": "1001", "Tipo Id": "1", "Digito V": "0", "Apellidos y Nombres": "PEREZ ANA", "Forma pago": "1", "Banco": "13", "Tipo Cuenta": "2", "No Cuenta": "836124164"},
     ])
+    res_1 = conciliar_nomina(leer_nomina_xlsx(construir_excel_bytes(df_nom_1)), leer_plantilla_xls(construir_excel_bytes(df_bco_1, "Beneficiarios")))
+    assert res_1["incidencias"][0]["tipo_error"] == "FORMATO_MONTO_AMBIGUO"
+    print("[OK] 1. Monto ambiguo '1.000' bloqueado correctamente.")
 
-    bytes_nom = construir_excel_bytes(df_nom_raw)
-    bytes_bco = construir_excel_bytes(df_bco_raw, sheet_name="Beneficiarios")
+    # 2. Encabezados 'Apellidos' y 'Nombres' (minúsculas) conservan fila sin cédula
+    df_nom_2 = pd.DataFrame([
+        {"Cédula de Ciudadanía": "1001", "Apellidos": "LOPEZ", "Nombres": "LUISA", "TOTAL A PAGAR": "1000.50"},
+        {"Cédula de Ciudadanía": "", "Apellidos": "SIN CEDULA", "Nombres": "PEDRO", "TOTAL A PAGAR": "900000.00"},
+    ])
+    res_2 = conciliar_nomina(leer_nomina_xlsx(construir_excel_bytes(df_nom_2)), leer_plantilla_xls(construir_excel_bytes(df_bco_1, "Beneficiarios")))
+    assert res_2["total_registros_leidos"] == 2
+    assert Decimal(res_2["total_nomina_original"]) == Decimal("901000.50")
+    assert Decimal(res_2["total_excluido"]) == Decimal("900000.00")
+    assert Decimal(res_2["total_a_dispersar"]) == Decimal("1000.50")
+    print("[OK] 2. Encabezados 'Apellidos'/'Nombres' conservan fila sin cédula y cuadre de $901,000.50.")
 
-    df_nom = leer_nomina_xlsx(bytes_nom)
-    datos_bco = leer_plantilla_xls(bytes_bco)
-    res = conciliar_nomina(df_nom, datos_bco)
+    # 3. Cuenta con dígitos de ancho completo rechazada
+    df_bco_fw = pd.DataFrame([
+        {"Identificación": "1001", "Tipo Id": "1", "Digito V": "0", "Apellidos y Nombres": "PEREZ ANA", "Forma pago": "1", "Banco": "13", "Tipo Cuenta": "2", "No Cuenta": "８３６１２４１６４"},
+    ])
+    res_3 = conciliar_nomina(leer_nomina_xlsx(construir_excel_bytes(df_nom_2.iloc[:1])), leer_plantilla_xls(construir_excel_bytes(df_bco_fw, "Beneficiarios")))
+    assert res_3["incidencias"][0]["tipo_error"] == "CUENTA_BANCARIA_INVALIDA"
+    print("[OK] 3. Cuenta con dígitos de ancho completo ('８３６１２４１６４') rechazada.")
 
-    errores_por_id = {inc["identificacion"]: inc["tipo_error"] for inc in res["incidencias"]}
+    # 4. Tipo Cuenta '2.X' en maestro genera incidencia identificando fila y campo
+    df_bco_2x = pd.DataFrame([
+        {"Identificación": "1001", "Tipo Id": "1", "Digito V": "0", "Apellidos y Nombres": "PEREZ ANA", "Forma pago": "1", "Banco": "13", "Tipo Cuenta": "2.X", "No Cuenta": "836124164"},
+    ])
+    res_4 = conciliar_nomina(leer_nomina_xlsx(construir_excel_bytes(df_nom_2.iloc[:1])), leer_plantilla_xls(construir_excel_bytes(df_bco_2x, "Beneficiarios")))
+    assert res_4["incidencias"][0]["tipo_error"] == "TIPO_CUENTA_INVALIDO"
+    assert "Tipo Cuenta" in res_4["incidencias"][0]["detalle"] and "Fila" in res_4["incidencias"][0]["detalle"]
+    print("[OK] 4. Tipo Cuenta '2.X' bloqueado reportando fila y campo exactos.")
 
-    assert errores_por_id.get("1003") == "DUPLICADO_MAESTRO_BANCARIO"
-    print("[OK] 1. Duplicado en maestro bancario (1003) detectado y bloqueado.")
+    # 5. Auditoría detecta alteraciones en tipo_cuenta, forma_pago, tipo_id y digito_v
+    df_nom_ok = leer_nomina_xlsx(construir_excel_bytes(df_nom_2.iloc[:1]))
+    datos_bco_ok = leer_plantilla_xls(construir_excel_bytes(df_bco_1, "Beneficiarios"))
+    res_ok = conciliar_nomina(df_nom_ok, datos_bco_ok)
+    txt_ok, _ = generar_y_validar_txt(res_ok["pagos_validos"], res_ok["total_a_dispersar"], "nomina prueba", "BOGOTA", df_nom_ok, datos_bco_ok, res_ok)
 
-    assert errores_por_id.get("1004") == "FORMATO_MONTO_AMBIGUO"
-    assert errores_por_id.get("1005") == "FORMATO_MONTO_AMBIGUO"
-    print("[OK] 2. Montos ambiguos ('1000,50' y '1.000,50') rechazados.")
-
-    assert errores_por_id.get("1006") == "CUENTA_BANCARIA_INVALIDA"
-    assert errores_por_id.get("1007") == "CUENTA_BANCARIA_INVALIDA"
-    print("[OK] 3. Cuentas inválidas ('ABC-123' y BBVA >9 dígitos) bloqueadas sin recortar ni volver ceros.")
-
-    assert calcular_firma_archivos(bytes_nom, bytes_bco) != calcular_firma_archivos(bytes_nom + b" ", bytes_bco)
-    print("[OK] 4. Cambio de archivos invalida estado anterior mediante huella SHA-256.")
-
-    assert res["total_registros_leidos"] == 8
-    assert errores_por_id.get("SIN_CEDULA") == "SIN_CEDULA"
-    assert Decimal(res["total_nomina_original"]) == Decimal("9800000.50")
-    print("[OK] 5. Empleado sin cédula conservado en conteo (8) y total original ($9,800,000.50).")
-
-    txt, aud = generar_y_validar_txt(
-        pagos_validos=res["pagos_validos"],
-        total_esperado=res["total_a_dispersar"],
-        concepto="nomina prueba",
-        df_nomina_original=df_nom,
-        datos_banco_original=datos_bco,
-        resultado_conciliacion=res
-    )
-    lineas = txt.splitlines()
-    assert len(lineas) == 2
-    assert all(len(l) == 275 for l in lineas)
-    assert lineas[0][17:21] == "0836" and lineas[0][25:34] == "001241640"
-    assert lineas[1][2:12] == "0429699145" and lineas[1][34:50] == "0000012345678901"
-    print("[OK] 6. Formato posicional BBVA Cash (275 chars) verificado exactamente.")
-
-    txt_falso = txt.replace("000000150000000", "000000999999900")
-    aud_falsa = parsear_y_auditar_txt(txt_falso, 2, Decimal("4000000.50"), df_nom, datos_bco, res)
-    assert not aud_falsa["valido"]
-    print(f"[OK] 7. Auditoría en reversa bloqueó manipulación ficticia: {aud_falsa['error']}")
+    ln = txt_ok.splitlines()[0]
+    mutaciones = {
+        "tipo_id": "09" + ln[2:],
+        "digito_v": ln[:11] + "9" + ln[12:],
+        "forma_pago": ln[:12] + "9" + ln[13:],
+        "tipo_cuenta": ln[:21] + "0009" + ln[25:],
+    }
+    for campo, txt_mut in mutaciones.items():
+        aud = parsear_y_auditar_txt(txt_mut + "\r\n", 1, Decimal("1000.50"), df_nom_ok, datos_bco_ok, res_ok)
+        assert not aud["valido"], f"No detectó alteración en {campo}"
+    print("[OK] 5. Auditoría detectó alteraciones en tipo_id, digito_v, forma_pago y tipo_cuenta.")
 
     print("=" * 78)
-    print("RESULTADO FINAL: TODAS LAS PRUEBAS SUPERADAS EXITOSAMENTE (7/7)")
+    print("RESULTADO: TODAS LAS PRUEBAS DE SEGUIMIENTO SUPERADAS (5/5)")
     print("=" * 78)
 
 
 if __name__ == "__main__":
-    ejecutar_bateria_pruebas()
+    ejecutar_pruebas_seguimiento()

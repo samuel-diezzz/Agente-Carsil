@@ -2,7 +2,12 @@ import re
 import unicodedata
 from decimal import Decimal
 import pandas as pd
-from core.reconciler import parsear_monto_estricto, validar_cuenta_bancaria_estricta
+from core.reconciler import (
+    _obtener_valor_ci,
+    parsear_monto_estricto,
+    validar_cuenta_bancaria_estricta,
+    validar_entero_ascii_estricto,
+)
 
 
 def limpiar_texto_plano(texto: str) -> str:
@@ -10,13 +15,13 @@ def limpiar_texto_plano(texto: str) -> str:
     s = str(texto or "").replace("ñ", "n").replace("Ñ", "N")
     nfkd = unicodedata.normalize("NFD", s)
     sin_tildes = "".join(c for c in nfkd if unicodedata.category(c) != "Mn")
-    return sin_tildes.upper()
+    return sin_tildes.encode("ascii", errors="ignore").decode("ascii").upper()
 
 
-def _validar_solo_digitos(valor: str, max_len: int, nombre_campo: str, ident: str) -> str:
+def _validar_solo_digitos_ascii(valor: str, max_len: int, nombre_campo: str, ident: str) -> str:
     limpio = str(valor or "").strip()
-    if not re.fullmatch(r"\d+", limpio):
-        raise ValueError(f"Campo '{nombre_campo}' inválido ('{limpio}') para cédula {ident}.")
+    if not re.fullmatch(r"[0-9]+", limpio):
+        raise ValueError(f"Campo '{nombre_campo}' inválido ('{limpio}') para cédula {ident}: solo dígitos ASCII.")
     if len(limpio) > max_len:
         raise ValueError(
             f"Campo '{nombre_campo}' ('{limpio}') excede el máximo de {max_len} dígitos para cédula {ident} (no se recorta)."
@@ -25,37 +30,24 @@ def _validar_solo_digitos(valor: str, max_len: int, nombre_campo: str, ident: st
 
 
 def formatear_identificacion_bbva(identificacion: str, digito_v: str = "0") -> str:
-    """
-    Ocupa exactamente 10 posiciones (indices 2 a 12):
-    - Si la cédula tiene 10 dígitos (ej. 1193525647), ocupa las 10 posiciones completas.
-    - Si tiene 9 dígitos o menos (ej. 42969914), se rellena a 9 con ceros + 1 dígito de verificación.
-    - Si supera 10 dígitos o no es numérica, lanza error sin recortar.
-    """
-    ident_limpia = _validar_solo_digitos(identificacion, 10, "Identificación", str(identificacion))
-    dv_limpio = _validar_solo_digitos(digito_v or "0", 1, "Dígito V", ident_limpia)
+    ident_limpia = _validar_solo_digitos_ascii(identificacion, 10, "Identificación", str(identificacion))
+    dv_limpio = _validar_solo_digitos_ascii(digito_v or "0", 1, "Dígito V", ident_limpia)
     if len(ident_limpia) == 10:
         return ident_limpia
     return f"{ident_limpia.zfill(9)}{dv_limpio}"
 
 
 def formatear_cuenta_bbva_275(cuenta_raw: str, banco: str, ident: str = "") -> tuple[str, str, str]:
-    """
-    Formatea oficina (4), cuenta BBVA (9) y bloque ACH (16) SIN recortar ni convertir entradas inválidas en ceros:
-    - Para BBVA ('0013'): exige exactamente 9 dígitos -> oficina '0XXX', cuenta '00YYYYYY0', ACH '0'*16.
-    - Para otros bancos (ACH): exige entre 6 y 16 dígitos numéricos:
-        * Si tiene <= 9 dígitos: cuenta_fmt = digitos.zfill(9), bloque_ach = '0'*16.
-        * Si tiene 10 a 16 dígitos: cuenta_fmt = '0'*9, bloque_ach = digitos.zfill(16) (sin truncar).
-    """
-    digitos = _validar_solo_digitos(cuenta_raw, 16, "No Cuenta", ident)
+    digitos = _validar_solo_digitos_ascii(cuenta_raw, 16, "No Cuenta", ident)
     if int(digitos) == 0:
         raise ValueError(f"Cuenta bancaria en ceros para cédula {ident}.")
 
-    banco_fmt = _validar_solo_digitos(banco, 4, "Banco", ident).zfill(4)
+    banco_fmt = _validar_solo_digitos_ascii(banco, 4, "Banco", ident).zfill(4)
 
     if banco_fmt == "0013":
         if len(digitos) != 9:
             raise ValueError(
-                f"Cuenta BBVA inválida ('{digitos}') para cédula {ident}: debe tener exactamente 9 dígitos (tiene {len(digitos)})."
+                f"Cuenta BBVA inválida ('{digitos}') para cédula {ident}: debe tener exactamente 9 dígitos."
             )
         oficina = digitos[:3].zfill(4)
         cuenta_fmt = f"00{digitos[3:]}0"
@@ -80,20 +72,16 @@ def generar_y_validar_txt(
     datos_banco_original: dict[str, pd.DataFrame] | None = None,
     resultado_conciliacion: dict | None = None
 ) -> tuple[str, dict]:
-    """
-    Genera el archivo plano TXT de 275 caracteres por línea (formato BBVA Cash Colombia)
-    y ejecuta la auditoría en reversa contra el formato BBVA y los insumos originales.
-    """
     lineas = []
 
     for pago in pagos_validos:
         ident_raw = str(pago["identificacion"]).strip()
-        tipo_id = _validar_solo_digitos(pago.get("tipo_id", "1"), 2, "Tipo Id", ident_raw).zfill(2)
+        tipo_id = _validar_solo_digitos_ascii(pago.get("tipo_id", "1"), 2, "Tipo Id", ident_raw).zfill(2)
         bloque_id = formatear_identificacion_bbva(ident_raw, pago.get("digito_v", "0"))
-        forma_pago = _validar_solo_digitos(pago.get("forma_pago", "1"), 1, "Forma pago", ident_raw)
-        cod_banco = _validar_solo_digitos(pago.get("banco", "13"), 4, "Banco", ident_raw).zfill(4)
+        forma_pago = _validar_solo_digitos_ascii(pago.get("forma_pago", "1"), 1, "Forma pago", ident_raw)
+        cod_banco = _validar_solo_digitos_ascii(pago.get("banco", "13"), 4, "Banco", ident_raw).zfill(4)
         oficina, cuenta_fmt, bloque_ach = formatear_cuenta_bbva_275(pago["cuenta"], cod_banco, ident_raw)
-        tipo_cuenta = _validar_solo_digitos(pago.get("tipo_cuenta", "2"), 4, "Tipo Cuenta", ident_raw).zfill(4)
+        tipo_cuenta = _validar_solo_digitos_ascii(pago.get("tipo_cuenta", "2"), 4, "Tipo Cuenta", ident_raw).zfill(4)
 
         monto_dec = Decimal(str(pago["monto"]))
         if monto_dec <= Decimal("0.00"):
@@ -111,21 +99,9 @@ def generar_y_validar_txt(
         campo_concepto = limpiar_texto_plano(concepto).ljust(40)[:40]
 
         linea = (
-            f"{tipo_id}"
-            f"{bloque_id}"
-            f"{forma_pago}"
-            f"{cod_banco}"
-            f"{oficina}"
-            f"{tipo_cuenta}"
-            f"{cuenta_fmt}"
-            f"{bloque_ach}"
-            f"{campo_valor}"
-            f"{fecha_limite}"
-            f"{relleno_fecha}"
-            f"{nombre}"
-            f"{campo_ciudad}"
-            f"{espacios_intermedios}"
-            f"{campo_concepto}"
+            f"{tipo_id}{bloque_id}{forma_pago}{cod_banco}{oficina}{tipo_cuenta}"
+            f"{cuenta_fmt}{bloque_ach}{campo_valor}{fecha_limite}{relleno_fecha}"
+            f"{nombre}{campo_ciudad}{espacios_intermedios}{campo_concepto}"
         )
 
         if len(linea) != 275:
@@ -135,8 +111,16 @@ def generar_y_validar_txt(
 
     contenido_txt = "\r\n".join(lineas) + "\r\n"
 
+    # Validar codificación exacta de descarga (cp1252 estricto, sin '?' por reemplazo)
+    try:
+        bytes_descarga = contenido_txt.encode("cp1252", errors="strict")
+    except UnicodeEncodeError as e:
+        raise ValueError(f"El archivo TXT contiene caracteres no representables en cp1252: {e}")
+
+    contenido_exacto_descarga = bytes_descarga.decode("cp1252", errors="strict")
+
     auditoria = parsear_y_auditar_txt(
-        contenido_txt=contenido_txt,
+        contenido_txt=contenido_exacto_descarga,
         cantidad_esperada=len(pagos_validos),
         total_esperado=Decimal(str(total_esperado)),
         df_nomina_original=df_nomina_original,
@@ -146,7 +130,7 @@ def generar_y_validar_txt(
     if not auditoria["valido"]:
         raise ValueError(f"Fallo de integridad al releer el TXT: {auditoria['error']}")
 
-    return contenido_txt, auditoria
+    return contenido_exacto_descarga, auditoria
 
 
 def parsear_y_auditar_txt(
@@ -158,25 +142,25 @@ def parsear_y_auditar_txt(
     resultado_conciliacion: dict | None = None
 ) -> dict:
     """
-    Auditoría independiente en reversa sobre el formato BBVA Cash (275 caracteres):
-    - Valida estructura posicional completa [0:275].
-    - Contrasta cada línea contra el Excel de nómina y el maestro bancario original.
-    - Verifica cuadre global (Dispersado + Excluido == Nómina Original).
+    Auditoría independiente en reversa sobre los bytes exactos de descarga (cp1252):
+    - Valida estructura BBVA Cash de 275 caracteres ASCII.
+    - Contrasta contra el maestro: banco, oficina, cuenta, ACH, tipo_cuenta, forma_pago, tipo_id y digito_v.
+    - Recalcula independientemente conteo y totales desde df_nomina_original.
     """
-    lineas = [l for l in contenido_txt.splitlines() if l]
+    if isinstance(contenido_txt, (bytes, bytearray)):
+        contenido_txt = contenido_txt.decode("cp1252", errors="strict")
 
+    lineas = [l for l in contenido_txt.splitlines() if l]
     if len(lineas) != cantidad_esperada:
         return {
-            "valido": False,
-            "registros_leidos": len(lineas),
-            "total_verificado": "0.00",
+            "valido": False, "registros_leidos": len(lineas), "total_verificado": "0.00",
             "contraste_insumos_ok": False,
             "error": f"Cantidad de líneas ({len(lineas)}) != registros válidos ({cantidad_esperada})."
         }
 
     mapa_nomina = {}
     if df_nomina_original is not None:
-        df_valid = df_nomina_original[df_nomina_original["Cédula de Ciudadanía"].str.fullmatch(r"\d+", na=False)]
+        df_valid = df_nomina_original[df_nomina_original["Cédula de Ciudadanía"].str.fullmatch(r"[0-9]+", na=False)]
         dups_nom = set(df_valid[df_valid.duplicated(subset=["Cédula de Ciudadanía"], keep=False)]["Cédula de Ciudadanía"])
         df_valid = df_valid[~df_valid["Cédula de Ciudadanía"].isin(dups_nom)]
         mapa_nomina = df_valid.set_index("Cédula de Ciudadanía").to_dict(orient="index")
@@ -193,13 +177,7 @@ def parsear_y_auditar_txt(
 
     for idx, linea in enumerate(lineas, start=1):
         if len(linea) != 275:
-            return {
-                "valido": False,
-                "registros_leidos": len(lineas),
-                "total_verificado": str(suma_recalculada),
-                "contraste_insumos_ok": False,
-                "error": f"Línea {idx} tiene {len(linea)} caracteres en lugar de 275."
-            }
+            return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx} tiene {len(linea)} caracteres en lugar de 275."}
 
         tipo_id = linea[0:2]
         bloque_id = linea[2:12]
@@ -216,14 +194,16 @@ def parsear_y_auditar_txt(
         ciudad = linea[115:151]
         espacios = linea[151:235]
 
-        # Validación estricta de posiciones BBVA
-        if not (tipo_id.isdigit() and bloque_id.isdigit() and forma_pago.isdigit() and cod_banco.isdigit()):
-            return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: encabezado numérico inválido."}
-        if not (oficina.isdigit() and tipo_cuenta.isdigit() and cuenta_bbva.isdigit() and bloque_ach.isdigit()):
-            return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: campos bancarios no numéricos."}
+        # Validación estricta solo dígitos ASCII [0-9]
+        campos_numericos = [
+            tipo_id, bloque_id, forma_pago, cod_banco, oficina,
+            tipo_cuenta, cuenta_bbva, bloque_ach, valor_str
+        ]
+        if not all(re.fullmatch(r"[0-9]+", c) for c in campos_numericos):
+            return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: contiene caracteres no ASCII o no numéricos en campos fijos."}
         if int(cuenta_bbva) == 0 and int(bloque_ach) == 0:
             return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: cuenta bancaria en ceros."}
-        if not valor_str.isdigit() or int(valor_str) <= 0:
+        if int(valor_str) <= 0:
             return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: valor de pago inválido."}
         if fecha_limite != "0" * 8 or relleno_fecha != "0" * 6 or espacios != " " * 84:
             return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: rellenos o posiciones fijas BBVA alteradas."}
@@ -233,54 +213,71 @@ def parsear_y_auditar_txt(
         monto_linea = Decimal(valor_str) / Decimal("100")
         suma_recalculada += monto_linea
 
-        # Contraste contra insumos originales (si fueron provistos)
         if mapa_nomina and mapa_banco:
-            # Resolver cédula (10 dígitos directos o 9 dígitos + 1 DV)
             id_10 = str(int(bloque_id))
             id_9 = str(int(bloque_id[:9]))
             ident_real = id_10 if id_10 in mapa_nomina else (id_9 if id_9 in mapa_nomina else None)
 
             if not ident_real or ident_real not in mapa_banco:
                 return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: identificación '{bloque_id}' no coincide con un registro único válido en insumos."}
-
             if ident_real in cedulas_en_txt:
                 return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: pago duplicado en TXT para cédula {ident_real}."}
             cedulas_en_txt.add(ident_real)
 
-            monto_nom, err_m = parsear_monto_estricto(mapa_nomina[ident_real].get("TOTAL A PAGAR"))
+            val_nom_raw = _obtener_valor_ci(mapa_nomina[ident_real], ["TOTAL A PAGAR", "VALOR A PAGAR", "NETO A PAGAR", "TOTAL"], None)
+            monto_nom, err_m = parsear_monto_estricto(val_nom_raw)
             if err_m or monto_nom != monto_linea:
                 return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: monto TXT (${monto_linea}) != nómina (${monto_nom}) para cédula {ident_real}."}
 
             reg_bco = mapa_banco[ident_real]
-            banco_orig = str(reg_bco.get("Banco", "")).strip().split(".")[0]
-            cta_orig, _, err_cta = validar_cuenta_bancaria_estricta(reg_bco.get("No Cuenta"), banco_orig)
-            if err_cta:
-                return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: cuenta inválida en maestro para {ident_real}."}
+            fila_b = reg_bco.get("_fila_excel", "?")
+
+            banco_orig, err_b = validar_entero_ascii_estricto(_obtener_valor_ci(reg_bco, ["Banco"], None), "Banco", 4, fila_b)
+            tc_orig, err_tc = validar_entero_ascii_estricto(_obtener_valor_ci(reg_bco, ["Tipo Cuenta"], None), "Tipo Cuenta", 4, fila_b, permitir_vacio_default="2")
+            fp_orig, err_fp = validar_entero_ascii_estricto(_obtener_valor_ci(reg_bco, ["Forma pago", "Forma de pago"], None), "Forma pago", 1, fila_b, permitir_vacio_default="1")
+            tid_orig, err_tid = validar_entero_ascii_estricto(_obtener_valor_ci(reg_bco, ["Tipo Id"], None), "Tipo Id", 2, fila_b, permitir_vacio_default="1")
+            dv_orig, err_dv = validar_entero_ascii_estricto(_obtener_valor_ci(reg_bco, ["Digito V", "Dígito V", "DV"], None), "Digito V", 1, fila_b, permitir_vacio_default="0")
+            cta_orig, _, err_cta = validar_cuenta_bancaria_estricta(_obtener_valor_ci(reg_bco, ["No Cuenta", "Número de Cuenta", "Numero de Cuenta"], None), banco_orig or "")
+
+            if any([err_b, err_tc, err_fp, err_tid, err_dv, err_cta]):
+                return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: dato inválido en maestro para cédula {ident_real}."}
 
             of_esp, cta_esp, ach_esp = formatear_cuenta_bbva_275(cta_orig, banco_orig, ident_real)
+            bloque_id_esp = formatear_identificacion_bbva(ident_real, dv_orig)
+
+            if tipo_id != tid_orig.zfill(2):
+                return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: tipo_id en TXT ('{tipo_id}') != maestro ('{tid_orig.zfill(2)}') para {ident_real}."}
+            if bloque_id != bloque_id_esp:
+                return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: identificación/dígito V en TXT ('{bloque_id}') != maestro ('{bloque_id_esp}') para {ident_real}."}
+            if forma_pago != fp_orig:
+                return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: forma_pago en TXT ('{forma_pago}') != maestro ('{fp_orig}') para {ident_real}."}
+            if tipo_cuenta != tc_orig.zfill(4):
+                return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: tipo_cuenta en TXT ('{tipo_cuenta}') != maestro ('{tc_orig.zfill(4)}') para {ident_real}."}
             if (cod_banco, oficina, cuenta_bbva, bloque_ach) != (banco_orig.zfill(4), of_esp, cta_esp, ach_esp):
-                return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: datos bancarios en TXT no coinciden con maestro para cédula {ident_real}."}
+                return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Línea {idx}: datos bancarios en TXT no coinciden con maestro para {ident_real}."}
 
     if suma_recalculada != total_esperado:
-        return {
-            "valido": False,
-            "registros_leidos": len(lineas),
-            "total_verificado": str(suma_recalculada),
-            "contraste_insumos_ok": False,
-            "error": f"Suma TXT (${suma_recalculada}) != total esperado (${total_esperado})."
-        }
+        return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Suma TXT (${suma_recalculada}) != total esperado (${total_esperado})."}
 
-    if resultado_conciliacion is not None:
-        total_orig = Decimal(str(resultado_conciliacion["total_nomina_original"]))
+    # Recálculo independiente desde df_nomina_original para detectar cualquier omisión de filas
+    if resultado_conciliacion is not None and df_nomina_original is not None:
+        conteo_original_real = len(df_nomina_original)
+        if resultado_conciliacion["total_registros_leidos"] != conteo_original_real:
+            return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Omisión de filas: conciliación reportó {resultado_conciliacion['total_registros_leidos']} pero Excel original tiene {conteo_original_real}."}
+
+        total_recalculado_excel = Decimal("0.00")
+        for _, r_orig in df_nomina_original.iterrows():
+            v_raw = _obtener_valor_ci(r_orig, ["TOTAL A PAGAR", "VALOR A PAGAR", "NETO A PAGAR", "TOTAL"], None)
+            m_ok, _ = parsear_monto_estricto(v_raw)
+            if m_ok is not None:
+                total_recalculado_excel += m_ok
+
+        total_orig_reportado = Decimal(str(resultado_conciliacion["total_nomina_original"]))
         total_excl = Decimal(str(resultado_conciliacion["total_excluido"]))
-        if suma_recalculada + total_excl != total_orig:
-            return {
-                "valido": False,
-                "registros_leidos": len(lineas),
-                "total_verificado": str(suma_recalculada),
-                "contraste_insumos_ok": False,
-                "error": f"Descuadre global: Dispersado (${suma_recalculada}) + Excluido (${total_excl}) != Original (${total_orig})."
-            }
+        if total_orig_reportado != total_recalculado_excel:
+            return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Total original reportado (${total_orig_reportado}) != recalculado desde Excel (${total_recalculado_excel})."}
+        if suma_recalculada + total_excl != total_recalculado_excel:
+            return {"valido": False, "registros_leidos": len(lineas), "total_verificado": str(suma_recalculada), "contraste_insumos_ok": False, "error": f"Descuadre global: Dispersado (${suma_recalculada}) + Excluido (${total_excl}) != Excel original (${total_recalculado_excel})."}
 
     return {
         "valido": True,

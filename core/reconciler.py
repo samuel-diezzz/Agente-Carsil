@@ -6,11 +6,32 @@ import pandas as pd
 TOPE_ADVERTENCIA_PAGO = Decimal("20000000.00")
 
 
+def _normalizar_clave(nombre: str) -> str:
+    s = unicodedata.normalize("NFD", str(nombre or ""))
+    sin_tildes = "".join(c for c in s if unicodedata.category(c) != "Mn")
+    return re.sub(r"\s+", " ", sin_tildes).strip().lower()
+
+
+def _obtener_valor_ci(row: dict | pd.Series, nombres_posibles: list[str], default=""):
+    """Obtiene el valor de una columna ignorando mayúsculas/minúsculas y tildes."""
+    claves = row.index if isinstance(row, pd.Series) else row.keys()
+    mapa = {_normalizar_clave(k): k for k in claves}
+    for candidato in nombres_posibles:
+        k_norm = _normalizar_clave(candidato)
+        if k_norm in mapa:
+            val = row[mapa[k_norm]]
+            if pd.isna(val):
+                return default
+            return val
+    return default
+
+
 def parsear_monto_estricto(valor) -> tuple[Decimal | None, str | None]:
     """
-    Valida estrictamente el formato numérico del monto.
-    Rechaza valores ambiguos con comas ('1000,50', '1.000,50'), símbolos o texto.
-    Retorna (Decimal, None) si es válido, o (None, motivo_error) si debe rechazarse.
+    Valida estrictamente el formato numérico ASCII del monto:
+    - Rechaza comas ('1000,50', '1.000,50') y múltiples puntos.
+    - Rechaza dígitos no ASCII (ancho completo).
+    - Rechaza formatos ambiguos de miles/decimales con 3 dígitos tras el punto (ej. '1.000').
     """
     if pd.isna(valor):
         return None, "El campo 'TOTAL A PAGAR' está vacío."
@@ -24,8 +45,16 @@ def parsear_monto_estricto(valor) -> tuple[Decimal | None, str | None]:
     if texto.count(".") > 1:
         return None, f"Formato de monto ambiguo ('{texto}'): contiene múltiples puntos."
 
-    if not re.fullmatch(r"-?\d+(\.\d+)?", texto):
-        return None, f"Formato de monto inválido ('{texto}'): contiene caracteres no numéricos."
+    # Solo dígitos ASCII [0-9]
+    if not re.fullmatch(r"-?[0-9]+(\.[0-9]+)?", texto):
+        return None, f"Formato de monto inválido ('{texto}'): contiene caracteres no numéricos o no ASCII."
+
+    # Bloquear '1.000' (ambigüedad entre $1.000 miles vs $1,00 decimal)
+    if re.fullmatch(r"-?[0-9]+\.[0-9]{3}", texto):
+        return None, (
+            f"Formato de monto ambiguo ('{texto}'): un punto seguido de exactamente 3 dígitos "
+            "puede significar separador de miles o decimales. Aclare el importe."
+        )
 
     try:
         monto = Decimal(texto).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -41,9 +70,53 @@ def parsear_monto_estricto(valor) -> tuple[Decimal | None, str | None]:
     return monto, None
 
 
+def validar_entero_ascii_estricto(
+    valor_raw,
+    nombre_campo: str,
+    max_len: int,
+    fila_banco: int | str,
+    valores_permitidos: set[str] | None = None,
+    permitir_vacio_default: str | None = None
+) -> tuple[str | None, str | None]:
+    """
+    Valida campos numéricos del maestro bancario SIN usar split('.')[0] permisivo.
+    Solo acepta dígitos ASCII [0-9] o sufijo exacto '.0+' generado por Excel.
+    Valores como '2.X' se rechazan reportando fila y campo exactos.
+    """
+    if pd.isna(valor_raw) or str(valor_raw).strip() == "" or str(valor_raw).strip().lower() == "nan":
+        if permitir_vacio_default is not None:
+            return permitir_vacio_default, None
+        return None, f"Fila {fila_banco} del maestro bancario, campo '{nombre_campo}': está vacío."
+
+    texto = str(valor_raw).strip()
+    if re.fullmatch(r"[0-9]+\.0+", texto):
+        texto = texto.split(".")[0]
+
+    if not re.fullmatch(r"[0-9]+", texto):
+        return None, (
+            f"Fila {fila_banco} del maestro bancario, campo '{nombre_campo}': "
+            f"valor inválido ('{texto}'). Solo se permiten dígitos ASCII."
+        )
+
+    if len(texto) > max_len:
+        return None, (
+            f"Fila {fila_banco} del maestro bancario, campo '{nombre_campo}': "
+            f"'{texto}' excede la longitud máxima de {max_len} dígitos."
+        )
+
+    if valores_permitidos is not None and texto not in valores_permitidos:
+        return None, (
+            f"Fila {fila_banco} del maestro bancario, campo '{nombre_campo}': "
+            f"valor '{texto}' no permitido (esperados: {sorted(valores_permitidos)})."
+        )
+
+    return texto, None
+
+
 def validar_cuenta_bancaria_estricta(no_cuenta_raw, banco: str) -> tuple[str | None, str, str | None]:
     """
-    Valida el número de cuenta SIN truncar dígitos y SIN convertir entradas inválidas en ceros:
+    Valida el número de cuenta usando estrictamente dígitos ASCII [0-9]:
+    - Rechaza dígitos de ancho completo (ej. '８３６１２４１６４'), letras o espacios.
     - BBVA (código '13'): exige exactamente 9 dígitos.
     - Otros bancos (ACH): exige entre 6 y 16 dígitos numéricos.
     """
@@ -54,11 +127,14 @@ def validar_cuenta_bancaria_estricta(no_cuenta_raw, banco: str) -> tuple[str | N
     if not texto or texto.lower() == "nan":
         return None, "", "No tiene número de cuenta registrado en el maestro bancario."
 
-    if re.fullmatch(r"\d+\.0+", texto):
+    if re.fullmatch(r"[0-9]+\.0+", texto):
         texto = texto.split(".")[0]
 
-    if not re.fullmatch(r"\d+", texto):
-        return None, "", f"Cuenta bancaria inválida ('{texto}'): contiene caracteres no numéricos o espacios."
+    if not re.fullmatch(r"[0-9]+", texto):
+        return None, "", (
+            f"Cuenta bancaria inválida ('{texto}'): contiene caracteres no numéricos, espacios "
+            "o dígitos especiales no ASCII (ancho completo)."
+        )
 
     if int(texto) == 0:
         return None, "", f"Cuenta bancaria inválida ('{texto}'): no puede estar compuesta solo por ceros."
@@ -114,7 +190,7 @@ def evaluar_diferencia_nombre(nombre_nomina: str, nombre_banco: str) -> tuple[st
 def conciliar_nomina(df_nomina: pd.DataFrame, datos_banco: dict[str, pd.DataFrame]) -> dict:
     """
     Concilia la nómina contra el maestro bancario con controles estrictos de integridad,
-    duplicidad en ambos archivos, formatos monetarios y cuentas bancarias.
+    duplicidad en ambos archivos, formatos monetarios, dígitos ASCII y campos bancarios.
     """
     df_maestro = datos_banco["beneficiarios"]
 
@@ -132,8 +208,8 @@ def conciliar_nomina(df_nomina: pd.DataFrame, datos_banco: dict[str, pd.DataFram
     )
     df_maestro_unico = df_maestro[~df_maestro["Identificación"].isin(duplicados_maestro)].copy()
 
-    # 2. Detectar cédulas duplicadas en la NÓMINA (solo entre filas con cédula válida)
-    con_cedula_mask = df_nomina["Cédula de Ciudadanía"].str.fullmatch(r"\d+", na=False)
+    # 2. Detectar cédulas duplicadas en la NÓMINA (solo entre filas con cédula ASCII válida)
+    con_cedula_mask = df_nomina["Cédula de Ciudadanía"].str.fullmatch(r"[0-9]+", na=False)
     duplicados_nomina = set(
         df_nomina[con_cedula_mask & df_nomina.duplicated(subset=["Cédula de Ciudadanía"], keep=False)][
             "Cédula de Ciudadanía"
@@ -146,17 +222,24 @@ def conciliar_nomina(df_nomina: pd.DataFrame, datos_banco: dict[str, pd.DataFram
         fila_excel = row.get("_fila_excel", "?")
         ident = str(row.get("Cédula de Ciudadanía", "")).strip()
         ident_raw = str(row.get("Cédula_Raw", ident)).strip()
-        nombre_nom = f"{row.get('APELLIDOS', '') or ''} {row.get('NOMBRES', '') or ''}".strip() or "(Sin nombre)"
-        obs_raw = str(row.get("OBSERVACIONES", "") or "").strip()
+
+        apellidos = str(_obtener_valor_ci(row, ["APELLIDOS", "APELLIDO"], "") or "").strip()
+        nombres = str(_obtener_valor_ci(row, ["NOMBRES", "NOMBRE"], "") or "").strip()
+        nombre_nom = f"{apellidos} {nombres}".strip()
+        if not nombre_nom:
+            nombre_nom = str(_obtener_valor_ci(row, ["APELLIDOS Y NOMBRES"], "") or "").strip() or "(Sin nombre)"
+
+        obs_raw = str(_obtener_valor_ci(row, ["OBSERVACIONES", "OBSERVACION"], "") or "").strip()
         obs = "" if obs_raw.lower() == "nan" else obs_raw
 
-        monto_valido, error_monto = parsear_monto_estricto(row.get("TOTAL A PAGAR"))
+        valor_total_raw = _obtener_valor_ci(row, ["TOTAL A PAGAR", "VALOR A PAGAR", "NETO A PAGAR", "TOTAL"], None)
+        monto_valido, error_monto = parsear_monto_estricto(valor_total_raw)
         monto_contable = monto_valido if monto_valido is not None else Decimal("0.00")
         total_nomina_original += monto_contable
-        monto_str = str(monto_valido) if monto_valido is not None else str(row.get("TOTAL A PAGAR", "0"))
+        monto_str = str(monto_valido) if monto_valido is not None else str(valor_total_raw or "0")
 
-        # Bloqueante A: Fila sin cédula o cédula no numérica
-        if not ident or not re.fullmatch(r"\d+", ident):
+        # Bloqueante A: Fila sin cédula o cédula no ASCII
+        if not ident or not re.fullmatch(r"[0-9]+", ident):
             total_excluido += monto_contable
             incidencias.append({
                 "fila_excel": fila_excel,
@@ -223,32 +306,115 @@ def conciliar_nomina(df_nomina: pd.DataFrame, datos_banco: dict[str, pd.DataFram
             continue
 
         datos_bco = mapa_maestro[ident]
-        banco = str(datos_bco.get("Banco", "") or "").strip()
-        if re.fullmatch(r"\d+\.0+", banco):
-            banco = banco.split(".")[0]
+        fila_banco = datos_bco.get("_fila_excel", "?")
 
-        # Bloqueante F: Código de banco inválido
-        if not re.fullmatch(r"\d{1,4}", banco) or int(banco) == 0:
+        # Bloqueante F: Validación estricta de Banco, Tipo Cuenta, Forma pago, Tipo Id y Digito V
+        banco, err_banco = validar_entero_ascii_estricto(
+            _obtener_valor_ci(datos_bco, ["Banco"], None),
+            nombre_campo="Banco",
+            max_len=4,
+            fila_banco=fila_banco
+        )
+        if err_banco or int(banco) == 0:
             total_excluido += monto_valido
             incidencias.append({
-                "fila_excel": fila_excel,
+                "fila_excel": fila_banco,
                 "identificacion": ident,
                 "nombre": nombre_nom,
                 "monto": str(monto_valido),
                 "tipo_error": "BANCO_INVALIDO",
-                "detalle": f"Código de banco inválido ('{banco}') en maestro bancario."
+                "detalle": err_banco or f"Fila {fila_banco} del maestro bancario, campo 'Banco': no puede ser 0."
             })
             continue
 
-        # Bloqueante G: Cuenta bancaria inválida (sin recortar ni convertir a ceros)
-        cuenta_ok, cod_oficina, error_cuenta = validar_cuenta_bancaria_estricta(datos_bco.get("No Cuenta"), banco)
+        tipo_cuenta, err_tc = validar_entero_ascii_estricto(
+            _obtener_valor_ci(datos_bco, ["Tipo Cuenta"], None),
+            nombre_campo="Tipo Cuenta",
+            max_len=4,
+            fila_banco=fila_banco,
+            permitir_vacio_default="2"
+        )
+        if err_tc:
+            total_excluido += monto_valido
+            incidencias.append({
+                "fila_excel": fila_banco,
+                "identificacion": ident,
+                "nombre": nombre_nom,
+                "monto": str(monto_valido),
+                "tipo_error": "TIPO_CUENTA_INVALIDO",
+                "detalle": err_tc
+            })
+            continue
+
+        forma_pago, err_fp = validar_entero_ascii_estricto(
+            _obtener_valor_ci(datos_bco, ["Forma pago", "Forma de pago"], None),
+            nombre_campo="Forma pago",
+            max_len=1,
+            fila_banco=fila_banco,
+            permitir_vacio_default="1"
+        )
+        if err_fp:
+            total_excluido += monto_valido
+            incidencias.append({
+                "fila_excel": fila_banco,
+                "identificacion": ident,
+                "nombre": nombre_nom,
+                "monto": str(monto_valido),
+                "tipo_error": "FORMA_PAGO_INVALIDA",
+                "detalle": err_fp
+            })
+            continue
+
+        tipo_id, err_tid = validar_entero_ascii_estricto(
+            _obtener_valor_ci(datos_bco, ["Tipo Id"], None),
+            nombre_campo="Tipo Id",
+            max_len=2,
+            fila_banco=fila_banco,
+            permitir_vacio_default="1"
+        )
+        if err_tid:
+            total_excluido += monto_valido
+            incidencias.append({
+                "fila_excel": fila_banco,
+                "identificacion": ident,
+                "nombre": nombre_nom,
+                "monto": str(monto_valido),
+                "tipo_error": "TIPO_ID_INVALIDO",
+                "detalle": err_tid
+            })
+            continue
+
+        digito_v, err_dv = validar_entero_ascii_estricto(
+            _obtener_valor_ci(datos_bco, ["Digito V", "Dígito V", "DV"], None),
+            nombre_campo="Digito V",
+            max_len=1,
+            fila_banco=fila_banco,
+            permitir_vacio_default="0"
+        )
+        if err_dv:
+            total_excluido += monto_valido
+            incidencias.append({
+                "fila_excel": fila_banco,
+                "identificacion": ident,
+                "nombre": nombre_nom,
+                "monto": str(monto_valido),
+                "tipo_error": "DIGITO_V_INVALIDO",
+                "detalle": err_dv
+            })
+            continue
+
+        # Bloqueante G: Cuenta bancaria inválida (solo ASCII [0-9], sin recortar ni volver ceros)
+        cuenta_ok, cod_oficina, error_cuenta = validar_cuenta_bancaria_estricta(
+            _obtener_valor_ci(datos_bco, ["No Cuenta", "Número de Cuenta", "Numero de Cuenta"], None),
+            banco
+        )
         if error_cuenta is not None:
             total_excluido += monto_valido
-            motivo = error_cuenta
+            motivo = f"Fila {fila_banco} del maestro bancario, campo 'No Cuenta': {error_cuenta}"
             if obs:
                 motivo += f" [Observación en nómina: {obs}]"
             incidencias.append({
-                "fila_excel": fila_excel,
+                "fila_excel": fila_banco,
                 "identificacion": ident,
                 "nombre": nombre_nom,
                 "monto": str(monto_valido),
@@ -257,7 +423,7 @@ def conciliar_nomina(df_nomina: pd.DataFrame, datos_banco: dict[str, pd.DataFram
             })
             continue
 
-        nombre_banco = str(datos_bco.get("Apellidos y Nombres") or nombre_nom).strip()
+        nombre_banco = str(_obtener_valor_ci(datos_bco, ["Apellidos y Nombres"], nombre_nom) or nombre_nom).strip()
 
         # Advertencias no bloqueantes
         if obs:
@@ -291,11 +457,6 @@ def conciliar_nomina(df_nomina: pd.DataFrame, datos_banco: dict[str, pd.DataFram
                 "detalle": f"El pago de ${monto_valido:,.2f} supera el umbral de $20,000,000.00. Se incluye pero requiere verificación."
             })
 
-        tipo_id = str(datos_bco.get("Tipo Id", "1") or "1").strip().split(".")[0]
-        digito_v = str(datos_bco.get("Digito V", "0") or "0").strip().split(".")[0]
-        forma_pago = str(datos_bco.get("Forma pago", "1") or "1").strip().split(".")[0]
-        tipo_cuenta = str(datos_bco.get("Tipo Cuenta", "2") or "2").strip().split(".")[0]
-
         pagos_validos.append({
             "identificacion": ident,
             "tipo_id": tipo_id,
@@ -307,7 +468,7 @@ def conciliar_nomina(df_nomina: pd.DataFrame, datos_banco: dict[str, pd.DataFram
             "cuenta": cuenta_ok,
             "cod_oficina": cod_oficina,
             "monto": monto_valido,
-            "email": str(datos_bco.get("E-mail (Opcional)", "") or "").strip()
+            "email": str(_obtener_valor_ci(datos_bco, ["E-mail (Opcional)", "Email", "Correo"], "") or "").strip()
         })
         total_lote += monto_valido
 
